@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Test Terrain - DINOv2 UGA</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --ko: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; padding: 16px;
+      background: var(--bg); color: var(--text);
+      max-width: 500px; margin-inline: auto;
+    }
+    h1 { font-size: 1.25rem; margin: 0 0 12px; }
+    .status {
+      padding: 10px 12px; border-radius: 8px;
+      background: var(--card); font-size: 0.9rem;
+      margin-bottom: 16px; border-left: 4px solid var(--accent);
+    }
+    .card {
+      background: var(--card); border-radius: 12px;
+      padding: 14px; margin-bottom: 14px;
+    }
+    .card h2 { font-size: 1rem; margin: 0 0 10px; color: var(--muted); }
+    input[type="file"] {
+      width: 100%; padding: 10px;
+      background: #0f172a; border: 1px dashed #475569;
+      border-radius: 8px; color: var(--text);
+    }
+    img.preview {
+      width: 100%; max-height: 220px; object-fit: cover;
+      border-radius: 8px; margin-top: 10px; display: none;
+    }
+    .result-box {
+      text-align: center; padding: 16px;
+      border-radius: 12px; background: var(--card);
+      border: 2px solid #334155;
+    }
+    .score { font-size: 2.2rem; font-weight: 800; margin: 4px 0; }
+    .badge {
+      display: inline-block; padding: 4px 12px;
+      border-radius: 999px; font-weight: 700; font-size: 0.9rem;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.2); color: var(--ok); }
+    .badge.ko { background: rgba(239, 68, 68, 0.2); color: var(--ko); }
+    .slider-row { margin-top: 14px; text-align: left; font-size: 0.85rem; color: var(--muted); }
+    input[type="range"] { width: 100%; margin-top: 6px; }
+    .meta { font-size: 0.75rem; color: var(--muted); margin-top: 8px; }
+  </style>
+</head>
+<body>
+
+  <h1>Prototype Reconnaissance Lieu (DINOv2)</h1>
+  <div id="status" class="status">Chargement de Transformers.js...</div>
+
+  <div class="card">
+    <h2>1. Photo cible (Référence)</h2>
+    <input type="file" id="refInput" accept="image/*" disabled>
+    <img id="refPreview" class="preview" alt="Référence">
+  </div>
+
+  <div class="card">
+    <h2>2. Photo du joueur (Terrain)</h2>
+    <input type="file" id="testInput" accept="image/*" disabled>
+    <img id="testPreview" class="preview" alt="Test">
+  </div>
+
+  <div class="result-box" id="resultBox" style="display: none;">
+    <div style="font-size: 0.85rem; color: var(--muted);">Similarité cosinus</div>
+    <div class="score" id="scoreValue">0.00</div>
+    <div id="verdictBadge" class="badge">En attente</div>
+    <div class="meta" id="perfInfo"></div>
+
+    <div class="slider-row">
+      <label for="threshold">Seuil de validation : <strong id="thresholdLabel">0.75</strong></label>
+      <input type="range" id="threshold" min="0.50" max="0.95" step="0.01" value="0.75">
+    </div>
+  </div>
+
+  <script type="module">
+    import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+
+    const statusEl = document.getElementById('status');
+    const refInput = document.getElementById('refInput');
+    const testInput = document.getElementById('testInput');
+    const refPreview = document.getElementById('refPreview');
+    const testPreview = document.getElementById('testPreview');
+    const resultBox = document.getElementById('resultBox');
+    const scoreValue = document.getElementById('scoreValue');
+    const verdictBadge = document.getElementById('verdictBadge');
+    const perfInfo = document.getElementById('perfInfo');
+    const thresholdSlider = document.getElementById('threshold');
+    const thresholdLabel = document.getElementById('thresholdLabel');
+
+    let extractor = null;
+    let refEmbedding = null;
+    let testEmbedding = null;
+    let lastScore = null;
+
+    // 1. Initialisation du modèle
+    async function initModel() {
+      try {
+        statusEl.textContent = 'Téléchargement de dinov2-small (~25 Mo, mis en cache ensuite)...';
+        extractor = await pipeline('image-feature-extraction', 'Xenova/dinov2-small');
+        statusEl.textContent = 'Modèle prêt. Charge une photo cible.';
+        statusEl.style.borderLeftColor = 'var(--ok)';
+        refInput.disabled = false;
+        testInput.disabled = false;
+      } catch (err) {
+        statusEl.textContent = 'Erreur chargement modèle : ' + err.message;
+        statusEl.style.borderLeftColor = 'var(--ko)';
+      }
+    }
+
+    // 2. Extraction du vecteur (384 dimensions)
+    async function getEmbedding(file) {
+      const url = URL.createObjectURL(file);
+      const t0 = performance.now();
+      const output = await extractor(url, { pooling: 'mean', normalize: true });
+      const duration = Math.round(performance.now() - t0);
+      URL.revokeObjectURL(url);
+      return { vector: output.data, duration };
+    }
+
+    // 3. Similarité cosinus
+    function cosineSimilarity(a, b) {
+      let dot = 0, normA = 0, normB = 0;
+      for (let i = 0; i < a.length; i++) {
+        dot += a[i] * b[i];
+        normA += a[i] * a[i];
+        normB += b[i] * b[i];
+      }
+      return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+    }
+
+    // 4. Mise à jour de l'affichage du verdict
+    function updateVerdict() {
+      if (lastScore === null) return;
+      const threshold = parseFloat(thresholdSlider.value);
+      thresholdLabel.textContent = threshold.toFixed(2);
+      scoreValue.textContent = lastScore.toFixed(3);
+
+      const isMatch = lastScore >= threshold;
+      verdictBadge.textContent = isMatch ? 'LIEU VALIDÉ' : 'PAS ENCORE';
+      verdictBadge.className = 'badge ' + (isMatch ? 'ok' : 'ko');
+    }
+
+    // Gestion photo cible
+    refInput.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      refPreview.src = URL.createObjectURL(file);
+      refPreview.style.display = 'block';
+      statusEl.textContent = 'Analyse de la photo cible...';
+
+      const res = await getEmbedding(file);
+      refEmbedding = res.vector;
+      statusEl.textContent = `Cible encodée en ${res.duration} ms. Prends maintenant une photo terrain.`;
+
+      if (testEmbedding) {
+        lastScore = cosineSimilarity(refEmbedding, testEmbedding);
+        resultBox.style.display = 'block';
+        updateVerdict();
+      }
+    });
+
+    // Gestion photo joueur
+    testInput.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      testPreview.src = URL.createObjectURL(file);
+      testPreview.style.display = 'block';
+      statusEl.textContent = 'Analyse de la photo terrain...';
+
+      const res = await getEmbedding(file);
+      testEmbedding = res.vector;
+      perfInfo.textContent = `Temps d'inférence sur ce téléphone : ${res.duration} ms`;
+
+      if (!refEmbedding) {
+        statusEl.textContent = 'Photo terrain analysée, mais il manque la photo cible (étape 1).';
+        return;
+      }
+
+      lastScore = cosineSimilarity(refEmbedding, testEmbedding);
+      resultBox.style.display = 'block';
+      statusEl.textContent = 'Comparaison terminée.';
+      updateVerdict();
+    });
+
+    thresholdSlider.addEventListener('input', updateVerdict);
+
+    initModel();
+  </script>
+</body>
+</html>
