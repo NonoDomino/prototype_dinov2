@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Test Terrain - DINOv2 UGA</title>
+  <title>Test Terrain - DINOv3 + contours</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -15,6 +15,7 @@
       --ko: #ef4444;
     }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    [hidden] { display: none !important; }
     body {
       margin: 0; padding: 16px;
       background: var(--bg); color: var(--text);
@@ -25,180 +26,570 @@
       padding: 10px 12px; border-radius: 8px;
       background: var(--card); font-size: 0.9rem;
       margin-bottom: 16px; border-left: 4px solid var(--accent);
+      white-space: pre-wrap; word-break: break-word;
     }
     .card {
       background: var(--card); border-radius: 12px;
       padding: 14px; margin-bottom: 14px;
     }
     .card h2 { font-size: 1rem; margin: 0 0 10px; color: var(--muted); }
-    input[type="file"] {
+    select {
       width: 100%; padding: 10px;
-      background: #0f172a; border: 1px dashed #475569;
-      border-radius: 8px; color: var(--text);
+      background: #0f172a; border: 1px solid #475569;
+      border-radius: 8px; color: var(--text); font-size: 0.9rem;
     }
+    .btn-row { display: flex; gap: 8px; }
+    .btn {
+      flex: 1; padding: 12px; border: 0; border-radius: 8px;
+      background: var(--accent); color: #fff;
+      font-weight: 600; font-size: 0.95rem; text-align: center; cursor: pointer;
+    }
+    .btn.secondary { background: #334155; }
+    .btn:disabled, .btn.disabled { opacity: 0.4; pointer-events: none; }
     img.preview {
-      width: 100%; max-height: 220px; object-fit: cover;
+      width: 100%; max-height: 240px; object-fit: contain; background: #0f172a;
       border-radius: 8px; margin-top: 10px; display: none;
     }
+    .note { font-size: 0.75rem; color: var(--muted); margin-top: 8px; }
+
     .result-box {
       text-align: center; padding: 16px;
       border-radius: 12px; background: var(--card);
       border: 2px solid #334155;
     }
-    .score { font-size: 2.2rem; font-weight: 800; margin: 4px 0; }
+    .scores { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .scores .label { font-size: 0.8rem; color: var(--muted); }
+    .score { font-size: 1.9rem; font-weight: 800; margin: 4px 0; }
     .badge {
       display: inline-block; padding: 4px 12px;
-      border-radius: 999px; font-weight: 700; font-size: 0.9rem;
+      border-radius: 999px; font-weight: 700; font-size: 0.8rem;
+      background: #334155; color: var(--muted);
     }
     .badge.ok { background: rgba(34, 197, 94, 0.2); color: var(--ok); }
     .badge.ko { background: rgba(239, 68, 68, 0.2); color: var(--ko); }
+    .verdict { margin-top: 16px; font-size: 1.05rem; padding: 8px 20px; }
     .slider-row { margin-top: 14px; text-align: left; font-size: 0.85rem; color: var(--muted); }
     input[type="range"] { width: 100%; margin-top: 6px; }
     .meta { font-size: 0.75rem; color: var(--muted); margin-top: 8px; }
+    .edges { display: flex; gap: 8px; justify-content: center; margin-top: 14px; }
+    .edges canvas { width: 96px; height: 96px; border-radius: 6px; background: #000; }
+
+    #camOverlay {
+      position: fixed; inset: 0; z-index: 10; background: #000;
+      display: flex; flex-direction: column;
+    }
+    #camVideo { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
+    .cam-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 16px 24px calc(16px + env(safe-area-inset-bottom, 0px));
+    }
+    .cam-bar .btn { flex: none; width: 90px; }
+    .cam-bar .spacer { width: 90px; }
+    .shutter {
+      width: 72px; height: 72px; border-radius: 50%; flex: none;
+      border: 4px solid #fff; background: rgba(255, 255, 255, 0.25); cursor: pointer;
+    }
+    .shutter:active { background: rgba(255, 255, 255, 0.7); }
   </style>
 </head>
 <body>
 
-  <h1>Prototype Reconnaissance Lieu (DINOv2)</h1>
-  <div id="status" class="status">Chargement de Transformers.js...</div>
+  <h1>Prototype Reconnaissance Lieu (DINOv3 + contours)</h1>
+  <div id="status" class="status">Initialisation...</div>
 
   <div class="card">
-    <h2>1. Photo cible (Référence)</h2>
-    <input type="file" id="refInput" accept="image/*" disabled>
+    <h2>Modèle</h2>
+    <select id="modelSelect">
+      <option value="onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX" selected>DINOv3 ViT-S/16 (21M) - léger, testé par la démo officielle</option>
+      <option value="onnx-community/dinov3-vits16plus-pretrain-lvd1689m-ONNX">DINOv3 ViT-S+/16 (29M)</option>
+      <option value="onnx-community/dinov3-vitb16-pretrain-lvd1689m-ONNX">DINOv3 ViT-B/16 (86M)</option>
+      <option value="onnx-community/dinov3-vitl16-pretrain-lvd1689m-ONNX">DINOv3 ViT-L/16 (300M) - lourd</option>
+    </select>
+  </div>
+
+  <div class="card">
+    <h2>1. Photo cible (côté créateur)</h2>
+    <div class="btn-row">
+      <button class="btn" id="refCamBtn" disabled>Prendre une photo</button>
+      <label class="btn secondary disabled" id="refFileLabel">
+        Importer
+        <input type="file" id="refFile" accept="image/*" hidden>
+      </label>
+    </div>
     <img id="refPreview" class="preview" alt="Référence">
   </div>
 
   <div class="card">
-    <h2>2. Photo du joueur (Terrain)</h2>
-    <input type="file" id="testInput" accept="image/*" disabled>
+    <h2>2. Photo du joueur (caméra uniquement)</h2>
+    <div class="btn-row">
+      <button class="btn" id="testCamBtn" disabled>Ouvrir la caméra</button>
+    </div>
     <img id="testPreview" class="preview" alt="Test">
   </div>
 
-  <div class="result-box" id="resultBox" style="display: none;">
-    <div style="font-size: 0.85rem; color: var(--muted);">Similarité cosinus</div>
-    <div class="score" id="scoreValue">0.00</div>
-    <div id="verdictBadge" class="badge">En attente</div>
+  <div class="result-box" id="resultBox" hidden>
+    <div class="scores">
+      <div>
+        <div class="label">Global (DINOv3)</div>
+        <div class="score" id="globalScore">-</div>
+        <div class="badge" id="globalBadge">-</div>
+      </div>
+      <div>
+        <div class="label">Contours</div>
+        <div class="score" id="edgeScore">-</div>
+        <div class="badge" id="edgeBadge">-</div>
+      </div>
+    </div>
+
+    <div id="verdictBadge" class="badge verdict">En attente</div>
     <div class="meta" id="perfInfo"></div>
 
     <div class="slider-row">
-      <label for="threshold">Seuil de validation : <strong id="thresholdLabel">0.75</strong></label>
-      <input type="range" id="threshold" min="0.50" max="0.95" step="0.01" value="0.75">
+      <label for="globalThreshold">Seuil global : <strong id="globalThresholdLabel">0.55</strong></label>
+      <input type="range" id="globalThreshold" min="0.20" max="0.95" step="0.01" value="0.55">
+    </div>
+    <div class="slider-row">
+      <label for="edgeThreshold">Seuil contours : <strong id="edgeThresholdLabel">0.45</strong></label>
+      <input type="range" id="edgeThreshold" min="0.00" max="0.90" step="0.01" value="0.45">
+    </div>
+
+    <div class="edges">
+      <canvas id="edgeRef" width="128" height="128"></canvas>
+      <canvas id="edgeTest" width="128" height="128"></canvas>
+    </div>
+    <div class="meta">Cartes de contours (cible / terrain), utiles pour régler le seuil.</div>
+  </div>
+
+  <div id="camOverlay" hidden>
+    <video id="camVideo" autoplay playsinline muted></video>
+    <div class="cam-bar">
+      <button class="btn secondary" id="camCancel">Annuler</button>
+      <button class="shutter" id="shutter" aria-label="Prendre la photo"></button>
+      <span class="spacer"></span>
     </div>
   </div>
 
   <script type="module">
-    import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+    import { pipeline, RawImage } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2';
 
-    const statusEl = document.getElementById('status');
-    const refInput = document.getElementById('refInput');
-    const testInput = document.getElementById('testInput');
-    const refPreview = document.getElementById('refPreview');
-    const testPreview = document.getElementById('testPreview');
-    const resultBox = document.getElementById('resultBox');
-    const scoreValue = document.getElementById('scoreValue');
-    const verdictBadge = document.getElementById('verdictBadge');
-    const perfInfo = document.getElementById('perfInfo');
-    const thresholdSlider = document.getElementById('threshold');
-    const thresholdLabel = document.getElementById('thresholdLabel');
+    // ---------- Réglages ----------
+    const LONG_SIDE = 448;   // plus grand côté envoyé à DINOv3 (multiple de 16 appliqué ensuite)
+    const EDGE_N = 128;      // taille des cartes de contours
 
-    let extractor = null;
-    let refEmbedding = null;
-    let testEmbedding = null;
-    let lastScore = null;
+    // ---------- DOM ----------
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $('status');
+    const modelSelect = $('modelSelect');
+    const refCamBtn = $('refCamBtn'), testCamBtn = $('testCamBtn');
+    const refFile = $('refFile'), refFileLabel = $('refFileLabel');
+    const previews = { ref: $('refPreview'), test: $('testPreview') };
+    const resultBox = $('resultBox');
+    const globalScoreEl = $('globalScore'), edgeScoreEl = $('edgeScore');
+    const globalBadge = $('globalBadge'), edgeBadge = $('edgeBadge');
+    const verdictBadge = $('verdictBadge'), perfInfo = $('perfInfo');
+    const globalSlider = $('globalThreshold'), edgeSlider = $('edgeThreshold');
+    const camOverlay = $('camOverlay'), camVideo = $('camVideo');
 
-    // 1. Initialisation du modèle
-    async function initModel() {
-      try {
-        statusEl.textContent = 'Téléchargement de dinov2-small (~25 Mo, mis en cache ensuite)...';
-        extractor = await pipeline('image-feature-extraction', 'Xenova/dinov2-small');
-        statusEl.textContent = 'Modèle prêt. Charge une photo cible.';
-        statusEl.style.borderLeftColor = 'var(--ok)';
-        refInput.disabled = false;
-        testInput.disabled = false;
-      } catch (err) {
-        statusEl.textContent = 'Erreur chargement modèle : ' + err.message;
-        statusEl.style.borderLeftColor = 'var(--ko)';
-      }
+    // ---------- État ----------
+    let extractor = null, patchSize = 16, numReg = 4, busy = false;
+    const state = {
+      ref:  { canvas: null, edge: null, emb: null },
+      test: { canvas: null, edge: null, emb: null, ms: null },
+    };
+    let last = { global: null, edge: null };
+
+    function setStatus(msg, kind = '') {
+      statusEl.textContent = msg;
+      statusEl.style.borderLeftColor = kind === 'ok' ? 'var(--ok)' : kind === 'ko' ? 'var(--ko)' : 'var(--accent)';
+    }
+    function updateEnabled() {
+      const on = !!extractor && !busy;
+      refCamBtn.disabled = !on;
+      testCamBtn.disabled = !on;
+      refFileLabel.classList.toggle('disabled', !on);
+      modelSelect.disabled = busy;
     }
 
-    // 2. Extraction du vecteur (384 dimensions)
-    async function getEmbedding(file) {
-      const url = URL.createObjectURL(file);
+    // ---------- Utilitaires image ----------
+    // Réduction par paliers (évite l'aliasing d'un drawImage 4000px -> 128px direct)
+    function downscale(src, w, h) {
+      let cur = src, cw = src.width, ch = src.height;
+      while (cw >= 2 * w && ch >= 2 * h) {
+        const c = document.createElement('canvas');
+        c.width = cw = Math.floor(cw / 2);
+        c.height = ch = Math.floor(ch / 2);
+        const cx = c.getContext('2d');
+        cx.imageSmoothingQuality = 'high';
+        cx.drawImage(cur, 0, 0, cw, ch);
+        cur = c;
+      }
+      const out = document.createElement('canvas');
+      out.width = w; out.height = h;
+      const ox = out.getContext('2d', { willReadFrequently: true });
+      ox.imageSmoothingQuality = 'high';
+      ox.drawImage(cur, 0, 0, w, h);
+      return out;
+    }
+
+    // ---------- Contours (Sobel) + comparaison ----------
+    // <edge>
+    const EDGE_SCALES = [0.85, 0.92, 1.0, 1.08, 1.18];
+    const EDGE_SHIFTS = [-16, -12, -8, -4, 0, 4, 8, 12, 16];
+
+    function gaussBlur(src, w, h, sigma) {
+      const r = Math.max(1, Math.ceil(sigma * 3));
+      const k = new Float32Array(2 * r + 1);
+      let sum = 0;
+      for (let i = -r; i <= r; i++) { const v = Math.exp(-(i * i) / (2 * sigma * sigma)); k[i + r] = v; sum += v; }
+      for (let i = 0; i < k.length; i++) k[i] /= sum;
+      const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let s = 0;
+        for (let i = -r; i <= r; i++) s += src[y * w + Math.min(w - 1, Math.max(0, x + i))] * k[i + r];
+        tmp[y * w + x] = s;
+      }
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let s = 0;
+        for (let i = -r; i <= r; i++) s += tmp[Math.min(h - 1, Math.max(0, y + i)) * w + x] * k[i + r];
+        out[y * w + x] = s;
+      }
+      return out;
+    }
+
+    // rgba: image w*h déjà réduite. Retourne la carte nette et une version floutée (tolérance de décalage),
+    // posées au centre d'un carré N*N (letterbox, sans déformation, sans recadrage).
+    function edgeMapsFromRGBA(rgba, w, h, N) {
+      const gray = new Float32Array(w * h);
+      for (let i = 0; i < w * h; i++) gray[i] = 0.299 * rgba[4 * i] + 0.587 * rgba[4 * i + 1] + 0.114 * rgba[4 * i + 2];
+      const g = gaussBlur(gray, w, h, 1.0);
+
+      const mag = new Float32Array(w * h);
+      for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        const gx = -g[i - w - 1] - 2 * g[i - 1] - g[i + w - 1] + g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1];
+        const gy = -g[i - w - 1] - 2 * g[i - w] - g[i - w + 1] + g[i + w - 1] + 2 * g[i + w] + g[i + w + 1];
+        mag[i] = Math.sqrt(Math.sqrt(gx * gx + gy * gy)); // compression : les contours faibles comptent
+      }
+      // Normalisation par le 95e percentile : insensible au contraste global / à l'exposition
+      const sorted = Float32Array.from(mag).sort();
+      const p95 = sorted[Math.floor(sorted.length * 0.95)];
+      const norm = p95 > 1e-6 ? p95 : 1;
+      for (let i = 0; i < mag.length; i++) mag[i] = Math.min(1, mag[i] / norm);
+
+      const sharp = new Float32Array(N * N);
+      const ox = (N - w) >> 1, oy = (N - h) >> 1;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) sharp[(y + oy) * N + (x + ox)] = mag[y * w + x];
+      const soft = gaussBlur(sharp, N, N, 2.0);
+      return { sharp, soft };
+    }
+
+    // Corrélation croisée normalisée (ZNCC), meilleure valeur sur un petit ensemble de décalages/échelles
+    // pour absorber les différences de cadrage.
+    function edgeSimilarity(A, B, N) {
+      const n = N * N;
+      let ma = 0;
+      for (let i = 0; i < n; i++) ma += A[i];
+      ma /= n;
+      const a = new Float32Array(n);
+      let sa = 0;
+      for (let i = 0; i < n; i++) { a[i] = A[i] - ma; sa += a[i] * a[i]; }
+      sa = Math.sqrt(sa);
+      if (sa < 1e-6) return 0;
+
+      const c = (N - 1) / 2;
+      let best = -1;
+      for (const s of EDGE_SCALES) for (const dy of EDGE_SHIFTS) for (const dx of EDGE_SHIFTS) {
+        let sb = 0, sbb = 0, sab = 0;
+        for (let y = 0; y < N; y++) {
+          const sy = Math.round((y - c) / s + c - dy);
+          if (sy < 0 || sy >= N) continue;
+          for (let x = 0; x < N; x++) {
+            const sx = Math.round((x - c) / s + c - dx);
+            if (sx < 0 || sx >= N) continue;
+            const b = B[sy * N + sx];
+            sb += b; sbb += b * b; sab += a[y * N + x] * b;
+          }
+        }
+        const varB = sbb - (sb * sb) / n;
+        if (varB < 1e-6) continue;
+        const ncc = sab / (sa * Math.sqrt(varB));
+        if (ncc > best) best = ncc;
+      }
+      return Math.max(0, best);
+    }
+    // </edge>
+
+    function edgeMapsFromCanvas(canvas) {
+      const s = EDGE_N / Math.max(canvas.width, canvas.height);
+      const w = Math.max(8, Math.round(canvas.width * s));
+      const h = Math.max(8, Math.round(canvas.height * s));
+      const small = downscale(canvas, w, h);
+      const data = small.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+      return edgeMapsFromRGBA(data, w, h, EDGE_N);
+    }
+
+    function drawEdges(el, sharp) {
+      const ctx = el.getContext('2d');
+      const img = ctx.createImageData(EDGE_N, EDGE_N);
+      for (let i = 0; i < sharp.length; i++) {
+        const v = sharp[i] * 255;
+        img.data[4 * i] = img.data[4 * i + 1] = img.data[4 * i + 2] = v;
+        img.data[4 * i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    function errText(err) {
+      if (err instanceof Error) return err.message;
+      if (typeof err === 'object' && err !== null) {
+        try { const j = JSON.stringify(err, Object.getOwnPropertyNames(err)); if (j && j !== '{}') return j; } catch (_) {}
+      }
+      return String(err);
+    }
+
+    // Teste chaque hôte utilisé pour savoir lequel est injoignable / bloqué
+    async function diagnose(modelId) {
+      const base = `https://huggingface.co/${modelId}/resolve/main`;
+      const checks = [
+        ['jsDelivr (bibliothèque)', 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2/package.json'],
+        ['HF config.json', `${base}/config.json`],
+        ['HF onnx/model_q4.onnx', `${base}/onnx/model_q4.onnx`],
+        ['HF onnx/model_q4.onnx_data', `${base}/onnx/model_q4.onnx_data`],
+      ];
+      const lines = [];
+      for (const [label, url] of checks) {
+        try {
+          const r = await fetch(url, { method: 'HEAD' });
+          lines.push(`${label} : HTTP ${r.status}`);
+        } catch (e) {
+          lines.push(`${label} : BLOQUÉ (réseau, CORS, bloqueur de pub ou fichier absent)`);
+        }
+      }
+      return lines.join('\n');
+    }
+
+    // ---------- DINOv3 ----------
+    async function loadModel(modelId) {
+      busy = true; updateEnabled();
+      try { await extractor?.dispose?.(); } catch (_) {}
+      extractor = null;
+
+      // WebGPU si dispo, sinon WASM
+      const attempts = navigator.gpu
+        ? [{ device: 'webgpu', dtype: 'q4' }, { device: 'wasm', dtype: 'q4' }]
+        : [{ device: 'wasm', dtype: 'q4' }];
+      const errors = [];
+      let lastFile = '';
+      for (const opt of attempts) {
+        try {
+          setStatus(`Chargement de ${modelId.split('/').pop()} (${opt.device}, ${opt.dtype})...`);
+          extractor = await pipeline('image-feature-extraction', modelId, {
+            ...opt,
+            progress_callback: (p) => {
+              if (p.file) lastFile = p.file;
+              if (p.status === 'progress' && p.file) setStatus(`Téléchargement ${p.file} : ${Math.round(p.progress)}% (${opt.device}, ${opt.dtype})`);
+            },
+          });
+          // Pas de resize/crop automatique : on fournit nous-mêmes l'image entière, multiple de la taille de patch
+          extractor.processor.image_processor.do_resize = false;
+          patchSize = extractor.model.config.patch_size ?? 16;
+          numReg = extractor.model.config.num_register_tokens ?? 0;
+          setStatus(`Modèle prêt (${opt.device}, ${opt.dtype}).`, 'ok');
+          break;
+        } catch (err) {
+          console.error(opt, err);
+          errors.push(`${opt.device}/${opt.dtype} [${lastFile || 'avant téléchargement'}] : ${errText(err)}`);
+          extractor = null;
+        }
+      }
+      if (!extractor) {
+        setStatus('Erreur chargement modèle.\n' + errors.join('\n') + '\n\nDiagnostic réseau...', 'ko');
+        const diag = await diagnose(modelId);
+        setStatus('Erreur chargement modèle.\n' + errors.join('\n') + '\n\nDiagnostic réseau :\n' + diag, 'ko');
+      }
+      busy = false; updateEnabled();
+    }
+
+    function l2(v) {
+      let s = 0;
+      for (let i = 0; i < v.length; i++) s += v[i] * v[i];
+      s = Math.sqrt(s) || 1;
+      const o = new Float32Array(v.length);
+      for (let i = 0; i < v.length; i++) o[i] = v[i] / s;
+      return o;
+    }
+
+    // Image entière (ratio conservé) -> tokens DINOv3 -> descripteur = [CLS normalisé, moyenne des patchs normalisée]
+    async function embed(canvas) {
       const t0 = performance.now();
-      const output = await extractor(url, { pooling: 'mean', normalize: true });
-      const duration = Math.round(performance.now() - t0);
-      URL.revokeObjectURL(url);
-      return { vector: output.data, duration };
+      const s = Math.min(1, LONG_SIDE / Math.max(canvas.width, canvas.height));
+      const w = Math.max(patchSize, Math.floor((canvas.width * s) / patchSize) * patchSize);
+      const h = Math.max(patchSize, Math.floor((canvas.height * s) / patchSize) * patchSize);
+      const input = downscale(canvas, w, h);
+
+      const feats = await extractor(await RawImage.fromCanvas(input));
+      const [, T, D] = feats.dims;
+      const data = feats.data;
+      const start = 1 + numReg; // CLS + registres, puis les patchs
+
+      const cls = data.slice(0, D);
+      const mean = new Float32Array(D);
+      for (let t = start; t < T; t++) for (let k = 0; k < D; k++) mean[k] += data[t * D + k];
+      const nP = Math.max(1, T - start);
+      for (let k = 0; k < D; k++) mean[k] /= nP;
+
+      const a = l2(cls), b = l2(mean);
+      const vec = new Float32Array(2 * D);
+      vec.set(a, 0); vec.set(b, D);
+      return { vec: l2(vec), ms: Math.round(performance.now() - t0) };
     }
 
-    // 3. Similarité cosinus
-    function cosineSimilarity(a, b) {
-      let dot = 0, normA = 0, normB = 0;
-      for (let i = 0; i < a.length; i++) {
-        dot += a[i] * b[i];
-        normA += a[i] * a[i];
-        normB += b[i] * b[i];
-      }
-      return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+    function cosine(a, b) {
+      let dot = 0, na = 0, nb = 0;
+      for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+      return dot / (Math.sqrt(na) * Math.sqrt(nb));
     }
 
-    // 4. Mise à jour de l'affichage du verdict
-    function updateVerdict() {
-      if (lastScore === null) return;
-      const threshold = parseFloat(thresholdSlider.value);
-      thresholdLabel.textContent = threshold.toFixed(2);
-      scoreValue.textContent = lastScore.toFixed(3);
+    // ---------- Comparaison / affichage ----------
+    function render() {
+      if (last.global === null) return;
+      const gT = parseFloat(globalSlider.value), eT = parseFloat(edgeSlider.value);
+      $('globalThresholdLabel').textContent = gT.toFixed(2);
+      $('edgeThresholdLabel').textContent = eT.toFixed(2);
+      globalScoreEl.textContent = last.global.toFixed(3);
+      edgeScoreEl.textContent = last.edge.toFixed(3);
 
-      const isMatch = lastScore >= threshold;
-      verdictBadge.textContent = isMatch ? 'LIEU VALIDÉ' : 'PAS ENCORE';
-      verdictBadge.className = 'badge ' + (isMatch ? 'ok' : 'ko');
+      const gOk = last.global >= gT, eOk = last.edge >= eT;
+      globalBadge.textContent = gOk ? 'OK' : 'KO';
+      globalBadge.className = 'badge ' + (gOk ? 'ok' : 'ko');
+      edgeBadge.textContent = eOk ? 'OK' : 'KO';
+      edgeBadge.className = 'badge ' + (eOk ? 'ok' : 'ko');
+
+      const valid = gOk && eOk;
+      verdictBadge.textContent = valid ? 'LIEU VALIDÉ' : 'PAS ENCORE';
+      verdictBadge.className = 'badge verdict ' + (valid ? 'ok' : 'ko');
     }
 
-    // Gestion photo cible
-    refInput.addEventListener('change', async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      refPreview.src = URL.createObjectURL(file);
-      refPreview.style.display = 'block';
-      statusEl.textContent = 'Analyse de la photo cible...';
-
-      const res = await getEmbedding(file);
-      refEmbedding = res.vector;
-      statusEl.textContent = `Cible encodée en ${res.duration} ms. Prends maintenant une photo terrain.`;
-
-      if (testEmbedding) {
-        lastScore = cosineSimilarity(refEmbedding, testEmbedding);
-        resultBox.style.display = 'block';
-        updateVerdict();
-      }
-    });
-
-    // Gestion photo joueur
-    testInput.addEventListener('change', async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      testPreview.src = URL.createObjectURL(file);
-      testPreview.style.display = 'block';
-      statusEl.textContent = 'Analyse de la photo terrain...';
-
-      const res = await getEmbedding(file);
-      testEmbedding = res.vector;
-      perfInfo.textContent = `Temps d'inférence sur ce téléphone : ${res.duration} ms`;
-
-      if (!refEmbedding) {
-        statusEl.textContent = 'Photo terrain analysée, mais il manque la photo cible (étape 1).';
+    function compare() {
+      const r = state.ref, t = state.test;
+      if (!r.emb || !t.emb) {
+        if (r.canvas && !t.canvas) setStatus('Cible chargée. Prends maintenant une photo terrain.');
+        if (!r.canvas && t.canvas) setStatus('Photo terrain analysée, il manque la photo cible (étape 1).');
         return;
       }
+      last.global = cosine(r.emb, t.emb);
+      last.edge = edgeSimilarity(r.edge.soft, t.edge.soft, EDGE_N);
+      drawEdges($('edgeRef'), r.edge.sharp);
+      drawEdges($('edgeTest'), t.edge.sharp);
+      perfInfo.textContent = `Inférence DINOv3 (photo terrain) : ${t.ms} ms`;
+      resultBox.hidden = false;
+      setStatus('Comparaison terminée.', 'ok');
+      render();
+    }
 
-      lastScore = cosineSimilarity(refEmbedding, testEmbedding);
-      resultBox.style.display = 'block';
-      statusEl.textContent = 'Comparaison terminée.';
-      updateVerdict();
+    async function setImage(slot, canvas) {
+      const s = state[slot];
+      s.canvas = canvas; s.emb = null;
+      previews[slot].src = canvas.toDataURL('image/jpeg', 0.7);
+      previews[slot].style.display = 'block';
+      busy = true; updateEnabled();
+      setStatus(slot === 'ref' ? 'Analyse de la photo cible...' : 'Analyse de la photo terrain...');
+      try {
+        s.edge = edgeMapsFromCanvas(canvas);
+        const r = await embed(canvas);
+        s.emb = r.vec; s.ms = r.ms;
+      } catch (err) {
+        console.error(err);
+        setStatus('Erreur pendant l\'analyse : ' + err.message, 'ko');
+      } finally {
+        busy = false; updateEnabled();
+      }
+      compare();
+    }
+
+    // ---------- Caméra (getUserMedia : pas d'accès à la galerie) ----------
+    let camStream = null, camSlot = null;
+
+    async function openCamera(slot) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setStatus('Caméra indisponible (HTTPS ou localhost requis).', 'ko');
+        return;
+      }
+      try {
+        camStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+          audio: false,
+        });
+      } catch (err) {
+        setStatus('Accès caméra impossible : ' + err.message, 'ko');
+        return;
+      }
+      camSlot = slot;
+      camVideo.srcObject = camStream;
+      camOverlay.hidden = false;
+      try { await camVideo.play(); } catch (_) {}
+    }
+
+    function closeCamera() {
+      camStream?.getTracks().forEach((t) => t.stop());
+      camStream = null;
+      camVideo.srcObject = null;
+      camOverlay.hidden = true;
+    }
+
+    $('shutter').addEventListener('click', async () => {
+      if (!camVideo.videoWidth) return;
+      const c = document.createElement('canvas');
+      c.width = camVideo.videoWidth; c.height = camVideo.videoHeight;
+      c.getContext('2d').drawImage(camVideo, 0, 0);
+      const slot = camSlot;
+      closeCamera();
+      await setImage(slot, c);
+    });
+    $('camCancel').addEventListener('click', closeCamera);
+
+    refCamBtn.addEventListener('click', () => openCamera('ref'));
+    testCamBtn.addEventListener('click', () => openCamera('test'));
+
+    // Import de fichier : uniquement pour la photo cible (côté créateur)
+    refFile.addEventListener('change', async (e) => {
+      const f = e.target.files[0];
+      e.target.value = '';
+      if (!f) return;
+      const bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
+      const c = document.createElement('canvas');
+      c.width = bmp.width; c.height = bmp.height;
+      c.getContext('2d').drawImage(bmp, 0, 0);
+      bmp.close();
+      await setImage('ref', c);
     });
 
-    thresholdSlider.addEventListener('input', updateVerdict);
+    // ---------- Changement de modèle : on ré-encode les images déjà chargées ----------
+    modelSelect.addEventListener('change', async () => {
+      await loadModel(modelSelect.value);
+      if (!extractor) return;
+      busy = true; updateEnabled();
+      try {
+        for (const slot of ['ref', 'test']) {
+          const s = state[slot];
+          s.emb = null;
+          if (s.canvas) { setStatus('Ré-analyse de la photo ' + (slot === 'ref' ? 'cible' : 'terrain') + '...'); const r = await embed(s.canvas); s.emb = r.vec; s.ms = r.ms; }
+        }
+      } catch (err) {
+        console.error(err);
+        setStatus('Erreur pendant l\'analyse : ' + err.message, 'ko');
+      } finally {
+        busy = false; updateEnabled();
+      }
+      compare();
+    });
 
-    initModel();
+    globalSlider.addEventListener('input', render);
+    edgeSlider.addEventListener('input', render);
+
+    // ---------- Démarrage ----------
+    if (!window.isSecureContext) setStatus('Contexte non sécurisé : la caméra ne fonctionnera qu\'en HTTPS ou sur localhost.', 'ko');
+    loadModel(modelSelect.value);
   </script>
 </body>
 </html>
