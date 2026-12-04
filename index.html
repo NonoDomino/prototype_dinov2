@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>3D Buildings & Geolocation Avatar</title>
+  <meta charset='utf-8'>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel='stylesheet' href='https://unpkg.com/maplibre-gl@6.21.0/dist/maplibre-gl.css' />
+
+  <style>
+      body { margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+      html, body, #map { height: 100%; }
+      #gps-hud {
+          position: absolute;
+          top: 12px;
+          left: 12px;
+          z-index: 10;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          background: rgba(20, 22, 28, 0.85);
+          color: #fff;
+          padding: 8px 12px;
+          border-radius: 999px;
+          font-size: 13px;
+          backdrop-filter: blur(6px);
+          box-shadow: 0 2px 10px rgba(0,0,0,0.25);
+      }
+      #gps-dot {
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          background: #ff9f0a;
+      }
+      #gps-dot.active { background: #30d158; }
+      #gps-dot.error { background: #ff453a; }
+      #recenter-btn {
+          background: #0a84ff;
+          color: #fff;
+          border: none;
+          border-radius: 999px;
+          padding: 4px 10px;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          display: none;
+      }
+      #recenter-btn:hover { background: #0070e0; }
+  </style>
+</head>
+<body>
+<div id="gps-hud">
+  <span id="gps-dot"></span>
+  <span id="gps-status">Locating GPS...</span>
+  <button id="recenter-btn">Recenter</button>
+</div>
+<div id="map"></div>
+
+<script type="module">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@6.21.0/dist/maplibre-gl.mjs';
+  import * as THREE from 'https://esm.sh/three@0.170.0';
+
+  const fallbackCoords = [5.7169, 45.1917];
+
+  const map = new maplibregl.Map({
+      style: `https://tiles.openfreemap.org/styles/positron`,
+      center: fallbackCoords,
+      zoom: 17,
+      pitch: 55,
+      bearing: -17.6,
+      container: 'map',
+      canvasContextAttributes: { antialias: true }
+  });
+
+  // Avatar navigation & animation state
+  const avatarState = {
+      currentLngLat: [...fallbackCoords],
+      targetLngLat: [...fallbackCoords],
+      bearing: 0,
+      targetBearing: 0,
+      isWalking: false,
+      hasInitialGpsFix: false,
+      followCamera: true
+  };
+
+  const gpsDot = document.getElementById('gps-dot');
+  const gpsStatus = document.getElementById('gps-status');
+  const recenterBtn = document.getElementById('recenter-btn');
+
+  recenterBtn.addEventListener('click', () => {
+      avatarState.followCamera = true;
+      recenterBtn.style.display = 'none';
+      map.easeTo({ center: avatarState.currentLngLat, duration: 500 });
+  });
+
+  // Pause auto-follow if the user manually drags the map
+  map.on('dragstart', () => {
+      avatarState.followCamera = false;
+      recenterBtn.style.display = 'inline-block';
+  });
+
+  function setTargetLocation(lng, lat, explicitHeadingDeg = null, snap = false) {
+      const prev = avatarState.targetLngLat;
+      const dx = lng - prev[0];
+      const dy = lat - prev[1];
+
+      // Approximate meter distance to ignore GPS jitter (< 1.2m)
+      const metersMoved = Math.hypot(
+          dx * 111320 * Math.cos((lat * Math.PI) / 180),
+          dy * 110540
+      );
+
+      if (snap) {
+          avatarState.currentLngLat = [lng, lat];
+          avatarState.targetLngLat = [lng, lat];
+          if (explicitHeadingDeg !== null && !Number.isNaN(explicitHeadingDeg)) {
+              const rad = (explicitHeadingDeg * Math.PI) / 180;
+              avatarState.bearing = rad;
+              avatarState.targetBearing = rad;
+          }
+          map.jumpTo({ center: [lng, lat] });
+          return;
+      }
+
+      if (metersMoved < 1.2) return;
+
+      avatarState.targetLngLat = [lng, lat];
+
+      if (explicitHeadingDeg !== null && !Number.isNaN(explicitHeadingDeg)) {
+          avatarState.targetBearing = (explicitHeadingDeg * Math.PI) / 180;
+      } else {
+          // Geographic bearing: 0 = North, PI/2 = East
+          avatarState.targetBearing = Math.atan2(
+              dx * Math.cos((lat * Math.PI) / 180),
+              dy
+          );
+      }
+  }
+
+  function startGeolocationTracking() {
+      if (!('geolocation' in navigator)) {
+          gpsDot.className = 'error';
+          gpsStatus.textContent = 'No GPS (click map to walk)';
+          return;
+      }
+
+      navigator.geolocation.watchPosition(
+          (pos) => {
+              const { longitude, latitude, heading, accuracy } = pos.coords;
+              gpsDot.className = 'active';
+              gpsStatus.textContent = `GPS Live (±${Math.round(accuracy)}m)`;
+
+              if (!avatarState.hasInitialGpsFix) {
+                  avatarState.hasInitialGpsFix = true;
+                  setTargetLocation(longitude, latitude, heading, true);
+              } else {
+                  setTargetLocation(longitude, latitude, heading, false);
+              }
+          },
+          (err) => {
+              gpsDot.className = 'error';
+              gpsStatus.textContent = 'GPS blocked (click map to walk)';
+              console.warn('Geolocation error:', err.message);
+          },
+          {
+              enableHighAccuracy: true,
+              maximumAge: 1000,
+              timeout: 10000
+          }
+      );
+  }
+
+  function createPolishedAvatar() {
+      const root = new THREE.Group();
+
+      // Materials (explicit FrontSide; winding is handled cleanly via model scale)
+      const matJacket = new THREE.MeshStandardMaterial({ color: 0xe63946, roughness: 0.45, metalness: 0.05 });
+      const matWhite = new THREE.MeshStandardMaterial({ color: 0xf8f9fa, roughness: 0.35 });
+      const matPants = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 0.75 });
+      const matSkin = new THREE.MeshStandardMaterial({ color: 0xffcba4, roughness: 0.55 });
+      const matHair = new THREE.MeshStandardMaterial({ color: 0x2b1e16, roughness: 0.7 });
+      const matPack = new THREE.MeshStandardMaterial({ color: 0x2b59c3, roughness: 0.5 });
+      const matSole = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 });
+      const matEye = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2 });
+
+      // 1. Ground contact shadow + Pokémon GO style radar rings
+      const shadowGeo = new THREE.CircleGeometry(0.65, 24);
+      const shadowMat = new THREE.MeshBasicMaterial({
+          color: 0x000000,
+          transparent: true,
+          opacity: 0.28,
+          depthWrite: false
+      });
+      const shadow = new THREE.Mesh(shadowGeo, shadowMat);
+      shadow.rotation.x = -Math.PI / 2;
+      shadow.position.y = 0.04;
+      root.add(shadow);
+
+      const innerRing = new THREE.Mesh(
+          new THREE.RingGeometry(0.85, 1.0, 36),
+          new THREE.MeshBasicMaterial({ color: 0x00d2ff, transparent: true, opacity: 0.85, depthWrite: false })
+      );
+      innerRing.rotation.x = -Math.PI / 2;
+      innerRing.position.y = 0.06;
+      root.add(innerRing);
+
+      const pulseRing = new THREE.Mesh(
+          new THREE.RingGeometry(1.05, 1.32, 36),
+          new THREE.MeshBasicMaterial({ color: 0x38e8ff, transparent: true, opacity: 0.55, depthWrite: false })
+      );
+      pulseRing.rotation.x = -Math.PI / 2;
+      pulseRing.position.y = 0.07;
+      root.add(pulseRing);
+
+      // 2. Main character rig
+      const bodyGroup = new THREE.Group();
+      root.add(bodyGroup);
+
+      // Helper to build a hip-pivoted leg + sneaker
+      function buildLeg(xOffset) {
+          const hipPivot = new THREE.Group();
+          hipPivot.position.set(xOffset, 1.05, 0);
+
+          const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.52, 6, 12), matPants);
+          thigh.position.y = -0.36;
+          hipPivot.add(thigh);
+
+          // Sneaker upper
+          const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.2, 0.5), matJacket);
+          shoe.position.set(0, -0.88, 0.08);
+          hipPivot.add(shoe);
+
+          // White sole & toe cap
+          const sole = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.08, 0.52), matSole);
+          sole.position.set(0, -0.99, 0.08);
+          hipPivot.add(sole);
+
+          return hipPivot;
+      }
+
+      const leftLeg = buildLeg(-0.2);
+      const rightLeg = buildLeg(0.2);
+      bodyGroup.add(leftLeg, rightLeg);
+
+      // Torso (jacket + white front stripe + collar)
+      const torsoGroup = new THREE.Group();
+      torsoGroup.position.y = 1.52;
+      bodyGroup.add(torsoGroup);
+
+      const chest = new THREE.Mesh(new THREE.CapsuleGeometry(0.36, 0.62, 8, 16), matJacket);
+      torsoGroup.add(chest);
+
+      const frontStripe = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.72, 0.06), matWhite);
+      frontStripe.position.set(0, -0.02, 0.34);
+      torsoGroup.add(frontStripe);
+
+      const waistBand = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.36, 0.14, 16), matWhite);
+      waistBand.position.y = -0.38;
+      torsoGroup.add(waistBand);
+
+      const collar = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.07, 8, 16), matWhite);
+      collar.rotation.x = Math.PI / 2;
+      collar.position.y = 0.46;
+      torsoGroup.add(collar);
+
+      // Backpack + shoulder straps
+      const pack = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.62, 0.28), matPack);
+      pack.position.set(0, 0.02, -0.38);
+      torsoGroup.add(pack);
+
+      const packFlap = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.18, 0.31), matWhite);
+      packFlap.position.set(0, 0.25, -0.38);
+      torsoGroup.add(packFlap);
+
+      [-0.22, 0.22].forEach((sx) => {
+          const strap = new THREE.Mesh(new THREE.TorusGeometry(0.36, 0.04, 6, 14, Math.PI), matPants);
+          strap.rotation.y = Math.PI / 2;
+          strap.position.set(sx, 0.08, -0.02);
+          torsoGroup.add(strap);
+      });
+
+      // Helper to build shoulder-pivoted arm + hand
+      function buildArm(xOffset) {
+          const shoulderPivot = new THREE.Group();
+          shoulderPivot.position.set(xOffset, 1.88, 0);
+
+          const sleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 0.48, 6, 12), matJacket);
+          sleeve.position.y = -0.3;
+          shoulderPivot.add(sleeve);
+
+          const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.135, 0.135, 0.08, 12), matWhite);
+          cuff.position.y = -0.54;
+          shoulderPivot.add(cuff);
+
+          const hand = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 12), matSkin);
+          hand.position.y = -0.66;
+          shoulderPivot.add(hand);
+
+          return shoulderPivot;
+      }
+
+      const leftArm = buildArm(-0.48);
+      const rightArm = buildArm(0.48);
+      leftArm.rotation.z = 0.12;
+      rightArm.rotation.z = -0.12;
+      bodyGroup.add(leftArm, rightArm);
+
+      // Head + Hair + Face + Trainer Cap
+      const headGroup = new THREE.Group();
+      headGroup.position.y = 2.46;
+      bodyGroup.add(headGroup);
+
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.42, 20, 20), matSkin);
+      headGroup.add(head);
+
+      // Hair back/sides
+      const hairBack = new THREE.Mesh(
+          new THREE.SphereGeometry(0.435, 18, 14, 0, Math.PI * 2, Math.PI * 0.35, Math.PI * 0.45),
+          matHair
+      );
+      hairBack.rotation.x = -0.25;
+      headGroup.add(hairBack);
+
+      // Eyes + Catchlights (facing +Z)
+      [-0.14, 0.14].forEach((ex) => {
+          const eye = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), matEye);
+          eye.scale.set(0.85, 1.25, 0.6);
+          eye.position.set(ex, -0.02, 0.39);
+          headGroup.add(eye);
+
+          const glint = new THREE.Mesh(new THREE.SphereGeometry(0.018, 6, 6), matWhite);
+          glint.position.set(ex + 0.018, 0.01, 0.42);
+          headGroup.add(glint);
+      });
+
+      // Cap crown (red) + front white panel + curved visor
+      const capCrown = new THREE.Mesh(
+          new THREE.SphereGeometry(0.445, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.52),
+          matJacket
+      );
+      capCrown.position.y = 0.03;
+      headGroup.add(capCrown);
+
+      const capFront = new THREE.Mesh(
+          new THREE.SphereGeometry(0.448, 16, 12, Math.PI * 0.28, Math.PI * 0.44, 0.12, Math.PI * 0.38),
+          matWhite
+      );
+      capFront.position.y = 0.03;
+      headGroup.add(capFront);
+
+      const capButton = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 8), matWhite);
+      capButton.position.y = 0.48;
+      headGroup.add(capButton);
+
+      const visor = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.45, 0.47, 0.05, 20, 1, false, -0.65, 1.3),
+          matJacket
+      );
+      visor.position.set(0, 0.05, 0.18);
+      visor.rotation.x = 0.12;
+      headGroup.add(visor);
+
+      return { root, bodyGroup, headGroup, pulseRing, leftLeg, rightLeg, leftArm, rightArm };
+  }
+
+  const avatarLayer = {
+      id: 'user-3d-avatar',
+      type: 'custom',
+      renderingMode: '3d',
+
+      onAdd(map, gl) {
+          this.camera = new THREE.Camera();
+          this.scene = new THREE.Scene();
+
+          // Balanced hemisphere + key directional light so surfaces never wash out
+          const hemiLight = new THREE.HemisphereLight(0xffffff, 0x6b7280, 1.15);
+          hemiLight.position.set(0, 50, 0);
+
+          const keyLight = new THREE.DirectionalLight(0xffffff, 1.25);
+          keyLight.position.set(25, 60, 45);
+
+          this.scene.add(hemiLight, keyLight);
+
+          this.avatar = createPolishedAvatar();
+          this.scene.add(this.avatar.root);
+
+          this.renderer = new THREE.WebGLRenderer({
+              canvas: map.getCanvas(),
+              context: gl,
+              antialias: true
+          });
+          this.renderer.autoClear = false;
+          this.clock = new THREE.Clock();
+      },
+
+      render(gl, args) {
+          const mvpMatrix = args.defaultProjectionData?.mainMatrix
+              || args.modelViewProjectionMatrix
+              || args;
+
+          const delta = Math.min(this.clock.getDelta(), 0.1);
+          const elapsed = this.clock.elapsedTime;
+
+          // Smoothly interpolate position toward target GPS coordinate
+          const dLng = avatarState.targetLngLat[0] - avatarState.currentLngLat[0];
+          const dLat = avatarState.targetLngLat[1] - avatarState.currentLngLat[1];
+          const dist = Math.hypot(dLng, dLat);
+
+          if (dist > 0.0000015) {
+              avatarState.isWalking = true;
+              const lerpFactor = 1 - Math.exp(-4.5 * delta);
+              avatarState.currentLngLat[0] += dLng * lerpFactor;
+              avatarState.currentLngLat[1] += dLat * lerpFactor;
+
+              if (avatarState.followCamera) {
+                  map.setCenter(avatarState.currentLngLat);
+              }
+          } else {
+              avatarState.currentLngLat[0] = avatarState.targetLngLat[0];
+              avatarState.currentLngLat[1] = avatarState.targetLngLat[1];
+              avatarState.isWalking = false;
+          }
+
+          // Shortest-path angular interpolation for smooth turns
+          const angleDiff = ((avatarState.targetBearing - avatarState.bearing + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+          avatarState.bearing += angleDiff * (1 - Math.exp(-10 * delta));
+
+          const mercator = maplibregl.MercatorCoordinate.fromLngLat(avatarState.currentLngLat, 0);
+          const meterScale = mercator.meterInMercatorCoordinateUnits();
+
+          // Non-to-scale sizing (~22m tall at zoom 17, scales up as you zoom out)
+          const zoomCompensation = Math.max(1, Math.pow(2, 16.5 - map.getZoom()) * 0.65);
+          const exaggeratedScale = meterScale * 7.5 * zoomCompensation;
+
+          // Ground radar pulse
+          const pulse = 1 + (Math.sin(elapsed * 3.2) * 0.5 + 0.5) * 0.35;
+          this.avatar.pulseRing.scale.set(pulse, pulse, 1);
+          this.avatar.pulseRing.material.opacity = 0.65 - (pulse - 1) * 1.4;
+
+          // Limb & body animation
+          if (avatarState.isWalking) {
+              const stride = Math.sin(elapsed * 11);
+              this.avatar.bodyGroup.position.y = Math.abs(stride) * 0.14;
+              this.avatar.leftLeg.rotation.x = stride * 0.65;
+              this.avatar.rightLeg.rotation.x = -stride * 0.65;
+              this.avatar.leftArm.rotation.x = -stride * 0.5;
+              this.avatar.rightArm.rotation.x = stride * 0.5;
+              this.avatar.headGroup.rotation.y = Math.sin(elapsed * 5.5) * 0.06;
+          } else {
+              const breath = Math.sin(elapsed * 2.4);
+              this.avatar.bodyGroup.position.y = breath * 0.03;
+              this.avatar.leftLeg.rotation.x *= 0.85;
+              this.avatar.rightLeg.rotation.x *= 0.85;
+              this.avatar.leftArm.rotation.x *= 0.85;
+              this.avatar.rightArm.rotation.x *= 0.85;
+              this.avatar.headGroup.rotation.y = Math.sin(elapsed * 1.1) * 0.12;
+          }
+
+          // Negative Y scale cancels MapLibre's South-down Mercator reflection so
+          // Three.js CCW front faces stay front-facing; (PI - bearing) aligns +Z to North.
+          const rotationX = new THREE.Matrix4().makeRotationAxis(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+          const rotationY = new THREE.Matrix4().makeRotationAxis(
+              new THREE.Vector3(0, 1, 0),
+              Math.PI - avatarState.bearing
+          );
+
+          const m = new THREE.Matrix4().fromArray(mvpMatrix);
+          const l = new THREE.Matrix4()
+              .makeTranslation(mercator.x, mercator.y, mercator.z)
+              .scale(new THREE.Vector3(exaggeratedScale, -exaggeratedScale, exaggeratedScale))
+              .multiply(rotationX)
+              .multiply(rotationY);
+
+          this.camera.projectionMatrix = m.multiply(l);
+
+          this.renderer.resetState();
+          // Ensure depth testing is active after MapLibre's 2D/symbol passes
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LEQUAL);
+
+          this.renderer.render(this.scene, this.camera);
+          map.triggerRepaint();
+      }
+  };
+
+  map.on('load', () => {
+      const layers = map.getStyle().layers;
+      let labelLayerId;
+      for (let i = 0; i < layers.length; i++) {
+          if (layers[i].type === 'symbol' && layers[i].layout['text-field']) {
+              labelLayerId = layers[i].id;
+              break;
+          }
+      }
+
+      map.addSource('openfreemap', {
+          url: `https://tiles.openfreemap.org/planet`,
+          type: 'vector',
+      });
+
+      map.addLayer(
+          {
+              'id': '3d-buildings',
+              'source': 'openfreemap',
+              'source-layer': 'building',
+              'type': 'fill-extrusion',
+              'minzoom': 15,
+              'filter': ['!=', ['get', 'hide_3d'], true],
+              'paint': {
+                  'fill-extrusion-color': [
+                      'interpolate',
+                      ['linear'],
+                      ['get', 'render_height'], 0, '#3d84db', 200, 'royalblue', 400, 'lightblue'
+                  ],
+                  'fill-extrusion-height': [
+                      'interpolate',
+                      ['linear'],
+                      ['zoom'],
+                      15, 0,
+                      16, ['get', 'render_height']
+                  ],
+                  'fill-extrusion-base': [
+                      'interpolate',
+                      ['linear'],
+                      ['zoom'],
+                      15, 0,
+                      16, ['get', 'render_min_height']
+                  ]
+              }
+          },
+          labelLayerId
+      );
+
+      map.addLayer(avatarLayer);
+
+      // Start live GPS tracking
+      startGeolocationTracking();
+
+      // Fallback/testing: clicking the map walks the avatar to that spot
+      map.on('click', (e) => {
+          setTargetLocation(e.lngLat.lng, e.lngLat.lat);
+      });
+  });
+</script>
+</body>
+</html>
