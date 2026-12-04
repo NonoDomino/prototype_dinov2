@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Test Terrain - DINOv3 + contours</title>
+  <title>Test Terrain - DINOv3</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -57,8 +57,7 @@
       border-radius: 12px; background: var(--card);
       border: 2px solid #334155;
     }
-    .scores { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-    .scores .label { font-size: 0.8rem; color: var(--muted); }
+    .label { font-size: 0.85rem; color: var(--muted); }
     .score { font-size: 1.9rem; font-weight: 800; margin: 4px 0; }
     .badge {
       display: inline-block; padding: 4px 12px;
@@ -71,8 +70,6 @@
     .slider-row { margin-top: 14px; text-align: left; font-size: 0.85rem; color: var(--muted); }
     input[type="range"] { width: 100%; margin-top: 6px; }
     .meta { font-size: 0.75rem; color: var(--muted); margin-top: 8px; }
-    .edges { display: flex; gap: 8px; justify-content: center; margin-top: 14px; }
-    .edges canvas { width: 96px; height: 96px; border-radius: 6px; background: #000; }
 
     #camOverlay {
       position: fixed; inset: 0; z-index: 10; background: #000;
@@ -94,7 +91,7 @@
 </head>
 <body>
 
-  <h1>Prototype Reconnaissance Lieu (DINOv3 + contours)</h1>
+  <h1>Prototype Reconnaissance Lieu (DINOv3)</h1>
   <div id="status" class="status">Initialisation...</div>
 
   <div class="card">
@@ -128,36 +125,16 @@
   </div>
 
   <div class="result-box" id="resultBox" hidden>
-    <div class="scores">
-      <div>
-        <div class="label">Global (DINOv3)</div>
-        <div class="score" id="globalScore">-</div>
-        <div class="badge" id="globalBadge">-</div>
-      </div>
-      <div>
-        <div class="label">Contours</div>
-        <div class="score" id="edgeScore">-</div>
-        <div class="badge" id="edgeBadge">-</div>
-      </div>
-    </div>
+    <div class="label">Similarité (DINOv3)</div>
+    <div class="score" id="globalScore">-</div>
 
     <div id="verdictBadge" class="badge verdict">En attente</div>
     <div class="meta" id="perfInfo"></div>
 
     <div class="slider-row">
-      <label for="globalThreshold">Seuil global : <strong id="globalThresholdLabel">0.55</strong></label>
+      <label for="globalThreshold">Seuil de validation : <strong id="globalThresholdLabel">0.55</strong></label>
       <input type="range" id="globalThreshold" min="0.20" max="0.95" step="0.01" value="0.55">
     </div>
-    <div class="slider-row">
-      <label for="edgeThreshold">Seuil contours : <strong id="edgeThresholdLabel">0.45</strong></label>
-      <input type="range" id="edgeThreshold" min="0.00" max="0.90" step="0.01" value="0.45">
-    </div>
-
-    <div class="edges">
-      <canvas id="edgeRef" width="128" height="128"></canvas>
-      <canvas id="edgeTest" width="128" height="128"></canvas>
-    </div>
-    <div class="meta">Cartes de contours (cible / terrain), utiles pour régler le seuil.</div>
   </div>
 
   <div id="camOverlay" hidden>
@@ -174,7 +151,6 @@
 
     // ---------- Réglages ----------
     const LONG_SIDE = 448;   // plus grand côté envoyé à DINOv3 (multiple de 16 appliqué ensuite)
-    const EDGE_N = 128;      // taille des cartes de contours
 
     // ---------- DOM ----------
     const $ = (id) => document.getElementById(id);
@@ -184,19 +160,18 @@
     const refFile = $('refFile'), refFileLabel = $('refFileLabel');
     const previews = { ref: $('refPreview'), test: $('testPreview') };
     const resultBox = $('resultBox');
-    const globalScoreEl = $('globalScore'), edgeScoreEl = $('edgeScore');
-    const globalBadge = $('globalBadge'), edgeBadge = $('edgeBadge');
+    const globalScoreEl = $('globalScore');
     const verdictBadge = $('verdictBadge'), perfInfo = $('perfInfo');
-    const globalSlider = $('globalThreshold'), edgeSlider = $('edgeThreshold');
+    const globalSlider = $('globalThreshold');
     const camOverlay = $('camOverlay'), camVideo = $('camVideo');
 
     // ---------- État ----------
     let extractor = null, patchSize = 16, numReg = 4, busy = false;
     const state = {
-      ref:  { canvas: null, edge: null, emb: null },
-      test: { canvas: null, edge: null, emb: null, ms: null },
+      ref:  { canvas: null, emb: null },
+      test: { canvas: null, emb: null, ms: null },
     };
-    let last = { global: null, edge: null };
+    let last = { global: null };
 
     function setStatus(msg, kind = '') {
       statusEl.textContent = msg;
@@ -229,114 +204,6 @@
       ox.imageSmoothingQuality = 'high';
       ox.drawImage(cur, 0, 0, w, h);
       return out;
-    }
-
-    // ---------- Contours (Sobel) + comparaison ----------
-    // <edge>
-    const EDGE_SCALES = [0.85, 0.92, 1.0, 1.08, 1.18];
-    const EDGE_SHIFTS = [-16, -12, -8, -4, 0, 4, 8, 12, 16];
-
-    function gaussBlur(src, w, h, sigma) {
-      const r = Math.max(1, Math.ceil(sigma * 3));
-      const k = new Float32Array(2 * r + 1);
-      let sum = 0;
-      for (let i = -r; i <= r; i++) { const v = Math.exp(-(i * i) / (2 * sigma * sigma)); k[i + r] = v; sum += v; }
-      for (let i = 0; i < k.length; i++) k[i] /= sum;
-      const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
-      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-        let s = 0;
-        for (let i = -r; i <= r; i++) s += src[y * w + Math.min(w - 1, Math.max(0, x + i))] * k[i + r];
-        tmp[y * w + x] = s;
-      }
-      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-        let s = 0;
-        for (let i = -r; i <= r; i++) s += tmp[Math.min(h - 1, Math.max(0, y + i)) * w + x] * k[i + r];
-        out[y * w + x] = s;
-      }
-      return out;
-    }
-
-    // rgba: image w*h déjà réduite. Retourne la carte nette et une version floutée (tolérance de décalage),
-    // posées au centre d'un carré N*N (letterbox, sans déformation, sans recadrage).
-    function edgeMapsFromRGBA(rgba, w, h, N) {
-      const gray = new Float32Array(w * h);
-      for (let i = 0; i < w * h; i++) gray[i] = 0.299 * rgba[4 * i] + 0.587 * rgba[4 * i + 1] + 0.114 * rgba[4 * i + 2];
-      const g = gaussBlur(gray, w, h, 1.0);
-
-      const mag = new Float32Array(w * h);
-      for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-        const i = y * w + x;
-        const gx = -g[i - w - 1] - 2 * g[i - 1] - g[i + w - 1] + g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1];
-        const gy = -g[i - w - 1] - 2 * g[i - w] - g[i - w + 1] + g[i + w - 1] + 2 * g[i + w] + g[i + w + 1];
-        mag[i] = Math.sqrt(Math.sqrt(gx * gx + gy * gy)); // compression : les contours faibles comptent
-      }
-      // Normalisation par le 95e percentile : insensible au contraste global / à l'exposition
-      const sorted = Float32Array.from(mag).sort();
-      const p95 = sorted[Math.floor(sorted.length * 0.95)];
-      const norm = p95 > 1e-6 ? p95 : 1;
-      for (let i = 0; i < mag.length; i++) mag[i] = Math.min(1, mag[i] / norm);
-
-      const sharp = new Float32Array(N * N);
-      const ox = (N - w) >> 1, oy = (N - h) >> 1;
-      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) sharp[(y + oy) * N + (x + ox)] = mag[y * w + x];
-      const soft = gaussBlur(sharp, N, N, 2.0);
-      return { sharp, soft };
-    }
-
-    // Corrélation croisée normalisée (ZNCC), meilleure valeur sur un petit ensemble de décalages/échelles
-    // pour absorber les différences de cadrage.
-    function edgeSimilarity(A, B, N) {
-      const n = N * N;
-      let ma = 0;
-      for (let i = 0; i < n; i++) ma += A[i];
-      ma /= n;
-      const a = new Float32Array(n);
-      let sa = 0;
-      for (let i = 0; i < n; i++) { a[i] = A[i] - ma; sa += a[i] * a[i]; }
-      sa = Math.sqrt(sa);
-      if (sa < 1e-6) return 0;
-
-      const c = (N - 1) / 2;
-      let best = -1;
-      for (const s of EDGE_SCALES) for (const dy of EDGE_SHIFTS) for (const dx of EDGE_SHIFTS) {
-        let sb = 0, sbb = 0, sab = 0;
-        for (let y = 0; y < N; y++) {
-          const sy = Math.round((y - c) / s + c - dy);
-          if (sy < 0 || sy >= N) continue;
-          for (let x = 0; x < N; x++) {
-            const sx = Math.round((x - c) / s + c - dx);
-            if (sx < 0 || sx >= N) continue;
-            const b = B[sy * N + sx];
-            sb += b; sbb += b * b; sab += a[y * N + x] * b;
-          }
-        }
-        const varB = sbb - (sb * sb) / n;
-        if (varB < 1e-6) continue;
-        const ncc = sab / (sa * Math.sqrt(varB));
-        if (ncc > best) best = ncc;
-      }
-      return Math.max(0, best);
-    }
-    // </edge>
-
-    function edgeMapsFromCanvas(canvas) {
-      const s = EDGE_N / Math.max(canvas.width, canvas.height);
-      const w = Math.max(8, Math.round(canvas.width * s));
-      const h = Math.max(8, Math.round(canvas.height * s));
-      const small = downscale(canvas, w, h);
-      const data = small.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
-      return edgeMapsFromRGBA(data, w, h, EDGE_N);
-    }
-
-    function drawEdges(el, sharp) {
-      const ctx = el.getContext('2d');
-      const img = ctx.createImageData(EDGE_N, EDGE_N);
-      for (let i = 0; i < sharp.length; i++) {
-        const v = sharp[i] * 255;
-        img.data[4 * i] = img.data[4 * i + 1] = img.data[4 * i + 2] = v;
-        img.data[4 * i + 3] = 255;
-      }
-      ctx.putImageData(img, 0, 0);
     }
 
     function errText(err) {
@@ -453,19 +320,10 @@
     // ---------- Comparaison / affichage ----------
     function render() {
       if (last.global === null) return;
-      const gT = parseFloat(globalSlider.value), eT = parseFloat(edgeSlider.value);
+      const gT = parseFloat(globalSlider.value);
       $('globalThresholdLabel').textContent = gT.toFixed(2);
-      $('edgeThresholdLabel').textContent = eT.toFixed(2);
       globalScoreEl.textContent = last.global.toFixed(3);
-      edgeScoreEl.textContent = last.edge.toFixed(3);
-
-      const gOk = last.global >= gT, eOk = last.edge >= eT;
-      globalBadge.textContent = gOk ? 'OK' : 'KO';
-      globalBadge.className = 'badge ' + (gOk ? 'ok' : 'ko');
-      edgeBadge.textContent = eOk ? 'OK' : 'KO';
-      edgeBadge.className = 'badge ' + (eOk ? 'ok' : 'ko');
-
-      const valid = gOk && eOk;
+      const valid = last.global >= gT;
       verdictBadge.textContent = valid ? 'LIEU VALIDÉ' : 'PAS ENCORE';
       verdictBadge.className = 'badge verdict ' + (valid ? 'ok' : 'ko');
     }
@@ -478,9 +336,6 @@
         return;
       }
       last.global = cosine(r.emb, t.emb);
-      last.edge = edgeSimilarity(r.edge.soft, t.edge.soft, EDGE_N);
-      drawEdges($('edgeRef'), r.edge.sharp);
-      drawEdges($('edgeTest'), t.edge.sharp);
       perfInfo.textContent = `Inférence DINOv3 (photo terrain) : ${t.ms} ms`;
       resultBox.hidden = false;
       setStatus('Comparaison terminée.', 'ok');
@@ -495,7 +350,6 @@
       busy = true; updateEnabled();
       setStatus(slot === 'ref' ? 'Analyse de la photo cible...' : 'Analyse de la photo terrain...');
       try {
-        s.edge = edgeMapsFromCanvas(canvas);
         const r = await embed(canvas);
         s.emb = r.vec; s.ms = r.ms;
       } catch (err) {
@@ -585,7 +439,6 @@
     });
 
     globalSlider.addEventListener('input', render);
-    edgeSlider.addEventListener('input', render);
 
     // ---------- Démarrage ----------
     if (!window.isSecureContext) setStatus('Contexte non sécurisé : la caméra ne fonctionnera qu\'en HTTPS ou sur localhost.', 'ko');
