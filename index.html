@@ -71,6 +71,21 @@
     input[type="range"] { width: 100%; margin-top: 6px; }
     .meta { font-size: 0.75rem; color: var(--muted); margin-top: 8px; }
 
+    .ref-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+    .ref-item { position: relative; border-radius: 8px; overflow: hidden; background: #0f172a; outline: 2px solid transparent; }
+    .ref-item.best { outline-color: var(--ok); }
+    .ref-item img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; }
+    .ref-item .del {
+      position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; padding: 0;
+      border: 0; border-radius: 50%; background: rgba(15, 23, 42, 0.85); color: #fff;
+      font-size: 1rem; line-height: 1; cursor: pointer;
+    }
+    .ref-item .sc {
+      position: absolute; left: 0; right: 0; bottom: 0; padding: 2px 4px; text-align: center;
+      font-size: 0.75rem; font-weight: 700; background: rgba(15, 23, 42, 0.8); color: var(--muted);
+    }
+    .ref-item.best .sc { color: var(--ok); }
+
     #camOverlay {
       position: fixed; inset: 0; z-index: 10; background: #000;
       display: flex; flex-direction: column;
@@ -105,15 +120,16 @@
   </div>
 
   <div class="card">
-    <h2>1. Photo cible (côté créateur)</h2>
+    <h2>1. Photos cibles (côté créateur)</h2>
     <div class="btn-row">
       <button class="btn" id="refCamBtn" disabled>Prendre une photo</button>
       <label class="btn secondary disabled" id="refFileLabel">
         Importer
-        <input type="file" id="refFile" accept="image/*" hidden>
+        <input type="file" id="refFile" accept="image/*" multiple hidden>
       </label>
     </div>
-    <img id="refPreview" class="preview" alt="Référence">
+    <div id="refList" class="ref-list"></div>
+    <div class="note">Ajoute plusieurs angles / conditions. Le score retenu est celui de la meilleure référence.</div>
   </div>
 
   <div class="card">
@@ -129,6 +145,7 @@
     <div class="score" id="globalScore">-</div>
 
     <div id="verdictBadge" class="badge verdict">En attente</div>
+    <div class="meta" id="bestInfo"></div>
     <div class="meta" id="perfInfo"></div>
 
     <div class="slider-row">
@@ -158,7 +175,8 @@
     const modelSelect = $('modelSelect');
     const refCamBtn = $('refCamBtn'), testCamBtn = $('testCamBtn');
     const refFile = $('refFile'), refFileLabel = $('refFileLabel');
-    const previews = { ref: $('refPreview'), test: $('testPreview') };
+    const previews = { test: $('testPreview') };
+    const refListEl = $('refList'), bestInfo = $('bestInfo');
     const resultBox = $('resultBox');
     const globalScoreEl = $('globalScore');
     const verdictBadge = $('verdictBadge'), perfInfo = $('perfInfo');
@@ -168,7 +186,7 @@
     // ---------- État ----------
     let extractor = null, patchSize = 16, numReg = 4, busy = false;
     const state = {
-      ref:  { canvas: null, emb: null },
+      refs: [],   // { canvas, emb, url, score }
       test: { canvas: null, emb: null, ms: null },
     };
     let last = { global: null };
@@ -328,14 +346,47 @@
       verdictBadge.className = 'badge verdict ' + (valid ? 'ok' : 'ko');
     }
 
+    function renderRefs() {
+      refListEl.innerHTML = '';
+      state.refs.forEach((r, i) => {
+        const item = document.createElement('div');
+        item.className = 'ref-item' + (last.best === r ? ' best' : '');
+        const img = document.createElement('img');
+        img.src = r.url; img.alt = 'Référence ' + (i + 1);
+        const del = document.createElement('button');
+        del.className = 'del'; del.textContent = '×'; del.title = 'Supprimer';
+        del.addEventListener('click', () => { state.refs.splice(i, 1); compare(); });
+        item.append(img, del);
+        if (r.score != null) {
+          const sc = document.createElement('div');
+          sc.className = 'sc'; sc.textContent = r.score.toFixed(3);
+          item.append(sc);
+        }
+        refListEl.append(item);
+      });
+    }
+
     function compare() {
-      const r = state.ref, t = state.test;
-      if (!r.emb || !t.emb) {
-        if (r.canvas && !t.canvas) setStatus('Cible chargée. Prends maintenant une photo terrain.');
-        if (!r.canvas && t.canvas) setStatus('Photo terrain analysée, il manque la photo cible (étape 1).');
+      const t = state.test;
+      const ready = state.refs.filter((r) => r.emb);
+      last.global = null; last.best = null;
+      state.refs.forEach((r) => { r.score = null; });
+
+      if (!t.emb || !ready.length) {
+        resultBox.hidden = true;
+        renderRefs();
+        if (ready.length && !t.canvas) setStatus(`${ready.length} cible(s) prête(s). Prends maintenant une photo terrain.`);
+        else if (!ready.length && t.canvas) setStatus('Photo terrain analysée, il manque une photo cible (étape 1).');
         return;
       }
-      last.global = cosine(r.emb, t.emb);
+      let best = -Infinity;
+      for (const r of ready) {
+        r.score = cosine(r.emb, t.emb);
+        if (r.score > best) { best = r.score; last.best = r; }
+      }
+      last.global = best;
+      renderRefs();
+      bestInfo.textContent = `Meilleure référence : n°${state.refs.indexOf(last.best) + 1} sur ${ready.length}`;
       perfInfo.textContent = `Inférence DINOv3 (photo terrain) : ${t.ms} ms`;
       resultBox.hidden = false;
       setStatus('Comparaison terminée.', 'ok');
@@ -343,18 +394,25 @@
     }
 
     async function setImage(slot, canvas) {
-      const s = state[slot];
-      s.canvas = canvas; s.emb = null;
-      previews[slot].src = canvas.toDataURL('image/jpeg', 0.7);
-      previews[slot].style.display = 'block';
+      let entry;
+      if (slot === 'ref') {
+        entry = { canvas, emb: null, url: canvas.toDataURL('image/jpeg', 0.6), score: null };
+        state.refs.push(entry);
+        renderRefs();
+      } else {
+        entry = state.test;
+        entry.canvas = canvas; entry.emb = null;
+        previews.test.src = canvas.toDataURL('image/jpeg', 0.7);
+        previews.test.style.display = 'block';
+      }
       busy = true; updateEnabled();
       setStatus(slot === 'ref' ? 'Analyse de la photo cible...' : 'Analyse de la photo terrain...');
       try {
         const r = await embed(canvas);
-        s.emb = r.vec; s.ms = r.ms;
+        entry.emb = r.vec; entry.ms = r.ms;
       } catch (err) {
         console.error(err);
-        setStatus('Erreur pendant l\'analyse : ' + err.message, 'ko');
+        setStatus('Erreur pendant l\'analyse : ' + errText(err), 'ko');
       } finally {
         busy = false; updateEnabled();
       }
@@ -405,17 +463,23 @@
     refCamBtn.addEventListener('click', () => openCamera('ref'));
     testCamBtn.addEventListener('click', () => openCamera('test'));
 
-    // Import de fichier : uniquement pour la photo cible (côté créateur)
+    // Import de fichiers : uniquement pour les photos cibles (côté créateur), plusieurs possibles
     refFile.addEventListener('change', async (e) => {
-      const f = e.target.files[0];
+      const files = [...e.target.files];
       e.target.value = '';
-      if (!f) return;
-      const bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
-      const c = document.createElement('canvas');
-      c.width = bmp.width; c.height = bmp.height;
-      c.getContext('2d').drawImage(bmp, 0, 0);
-      bmp.close();
-      await setImage('ref', c);
+      for (const f of files) {
+        try {
+          const bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
+          const c = document.createElement('canvas');
+          c.width = bmp.width; c.height = bmp.height;
+          c.getContext('2d').drawImage(bmp, 0, 0);
+          bmp.close();
+          await setImage('ref', c);
+        } catch (err) {
+          console.error(err);
+          setStatus('Image illisible : ' + errText(err), 'ko');
+        }
+      }
     });
 
     // ---------- Changement de modèle : on ré-encode les images déjà chargées ----------
@@ -424,14 +488,15 @@
       if (!extractor) return;
       busy = true; updateEnabled();
       try {
-        for (const slot of ['ref', 'test']) {
-          const s = state[slot];
-          s.emb = null;
-          if (s.canvas) { setStatus('Ré-analyse de la photo ' + (slot === 'ref' ? 'cible' : 'terrain') + '...'); const r = await embed(s.canvas); s.emb = r.vec; s.ms = r.ms; }
+        const items = [...state.refs, state.test].filter((i) => i.canvas);
+        for (const [n, it] of items.entries()) {
+          it.emb = null;
+          setStatus(`Ré-analyse des photos (${n + 1}/${items.length})...`);
+          const r = await embed(it.canvas); it.emb = r.vec; it.ms = r.ms;
         }
       } catch (err) {
         console.error(err);
-        setStatus('Erreur pendant l\'analyse : ' + err.message, 'ko');
+        setStatus('Erreur pendant l\'analyse : ' + errText(err), 'ko');
       } finally {
         busy = false; updateEnabled();
       }
